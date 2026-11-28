@@ -56,7 +56,7 @@ load_env()
 CONFIG_FILE = _path_from_env("CONFIG_FILE", "config.json")
 ENV_FILE = _path_from_env("ENV_FILE", ".env")
 STATE_FILE = _path_from_env("STATE_FILE", ".state.json")
-MAX_EMBEDS_PER_BATCH = 5
+MAX_EMBEDS_PER_BATCH = 4
 
 
 def get_env(key, default=None):

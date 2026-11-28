@@ -1,7 +1,7 @@
 {
   "api_url": "https://coordinates-api.pokemongopro.com/search",
   "interval_seconds_min": 2,
-  "interval_seconds_max": 5,
+  "interval_seconds_max": 2,
   "payload": {
     "background_only": false,
     "blacklist_forms": [],

@@ -42,10 +42,14 @@ jobs:
 
       - name: Run monitor (5 giờ) và xếp hàng lượt kế tiếp
         env:
-          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           BEARER_TOKEN: ${{ secrets.BEARER_TOKEN }}
+          # Chế độ bot Discord (có nút "Hiện toạ độ"): cần cả 2 secret dưới đây
+          DISCORD_BOT_TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          DISCORD_CHANNEL_ID: ${{ secrets.DISCORD_CHANNEL_ID }}
+          # (tuỳ chọn) nếu chưa có bot thì bot tự quay về dùng webhook
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
           STATE_FILE: data/.state.json
-          REVEAL_COORDS: "true"   # tự lấy toạ độ và gắn vào embed (đặt "false" để tắt)
+          REVEAL_COORDS: "false"   # chỉ dùng cho chế độ webhook; chế độ bot lấy toạ độ khi bấm nút
           MAX_PER_BATCH: "4"   # tối đa 4 con (và 4 lần reveal) mỗi lần kiểm tra; phần dư để lần sau
           GH_TOKEN: ${{ github.token }}
         run: |

@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const maxEmbedsPerBatch = 10
+const maxEmbedsPerBatch = 4
 
 const defaultPayload = `{"background_only":false,"blacklist_forms":[],"blacklist_pokemon_ids":[],"blacklist_species_forms":[],"boosted":null,"center_lat":null,"center_lng":null,"cp_max":null,"cp_min":null,"forms":[],"gender":null,"iv_mode":"percent","iv_percent_max":null,"iv_percent_min":100,"level_max":null,"level_min":null,"location":null,"min_ttl":null,"pokemon_ids":[585,828,660,33,505,480,481,482,201,849],"pvp_include_pre_evolutions":true,"pvp_league":"great","pvp_min_cp":null,"pvp_mode":false,"pvp_top_rank":null,"radius_km":null,"raw_iv_atk":null,"raw_iv_def":null,"raw_iv_sta":null,"shiny_account":null,"shiny_only":false,"sizes":[],"sort":"DSP","species_forms":[],"weather_id":null}`
 

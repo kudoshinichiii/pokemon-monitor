@@ -344,7 +344,7 @@ func buildCountdown(despawnStr string) string {
 	return fmt.Sprintf("<t:%d:R>", t.Unix())
 }
 
-func buildEmbed(p PokemonResult, coords string) DiscordEmbed {
+func buildEmbed(p PokemonResult) DiscordEmbed {
 	name := p.PokemonName
 	if name == "" {
 		name = "Unknown"
@@ -415,10 +415,6 @@ func buildEmbed(p PokemonResult, coords string) DiscordEmbed {
 		{Name: "Despawns", Value: buildCountdown(p.DespawnAt), Inline: false},
 		{Name: "Location", Value: fmt.Sprintf("[%s](%s)", loc, revealURL), Inline: false},
 	}
-	if coords != "" {
-		// Spoiler: bấm vào để hiện toạ độ ngay trong Discord
-		fields = append(fields, EmbedField{Name: "Toạ độ (bấm để hiện)", Value: "||" + coords + "||", Inline: false})
-	}
 
 	return DiscordEmbed{
 		Title: fmt.Sprintf("%s%s%s", name, genderEmoji, weatherEmoji),
@@ -449,9 +445,12 @@ func sendDiscord(webhookURL, bearerToken string, pokemonList []PokemonResult) {
 		if os.Getenv("REVEAL_COORDS") == "true" {
 			coords = fetchCoords(p.RevealCode, bearerToken)
 		}
-		embed := buildEmbed(p, coords)
+		embed := buildEmbed(p)
+		// Toạ độ là text thuần nằm riêng trong nội dung tin nhắn (không có ký tự định dạng),
+		// nên nhấn giữ tin nhắn -> "Sao chép văn bản" sẽ copy đúng "lat,lng".
 		payload := DiscordWebhookPayload{
-			Embeds: []DiscordEmbed{embed},
+			Content: coords,
+			Embeds:  []DiscordEmbed{embed},
 		}
 
 		body, err := json.Marshal(payload)

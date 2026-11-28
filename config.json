@@ -21,7 +21,7 @@
     "level_min": null,
     "location": null,
     "min_ttl": null,
-    "pokemon_ids": [585, 828, 660, 33, 505, 480, 481, 482, 201, 849],
+    "pokemon_ids": [],
     "pvp_include_pre_evolutions": true,
     "pvp_league": "great",
     "pvp_min_cp": null,

@@ -23,7 +23,7 @@
     "min_ttl": null,
     "pokemon_ids": [],
     "pvp_include_pre_evolutions": true,
-    "pvp_league": [],
+    "pvp_league": "",
     "pvp_min_cp": null,
     "pvp_mode": false,
     "pvp_top_rank": null,

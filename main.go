@@ -1,14 +1,21 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	crand "crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +23,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -648,6 +657,9 @@ func sendDiscord(webhookURL, bearerToken string, pokemonList []PokemonResult) in
 	if len(pokemonList) == 0 {
 		return 0
 	}
+	if botEnabled() {
+		return sendViaBot(pokemonList)
+	}
 
 	limit := len(pokemonList)
 	if max := batchLimit(); limit > max {
@@ -831,8 +843,8 @@ func main() {
 	webhookURL := os.Getenv("WEBHOOK_URL")
 	bearerToken := os.Getenv("BEARER_TOKEN")
 
-	if webhookURL == "" || bearerToken == "" {
-		fmt.Fprintln(os.Stderr, "❌ Missing configuration. Please set WEBHOOK_URL and BEARER_TOKEN")
+	if (webhookURL == "" && !botEnabled()) || bearerToken == "" {
+		fmt.Fprintln(os.Stderr, "❌ Missing configuration. Please set BEARER_TOKEN and either WEBHOOK_URL or DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID")
 		fmt.Fprintf(os.Stderr, "   Edit %s (see .env.example for reference)\n", envFile)
 		os.Exit(1)
 	}
@@ -848,6 +860,10 @@ func main() {
 	defer stop()
 
 	fmt.Println("🔄 Starting continuous monitoring (Ctrl+C to stop)")
+	if botEnabled() {
+		coordsCache.load(filepath.Join(filepath.Dir(stateFile), "reveals.json"))
+		go runGateway(ctx, os.Getenv("DISCORD_BOT_TOKEN"), bearerToken)
+	}
 
 	// floor: khoảng chờ tối thiểu tự học được. Mỗi lần bị 429 sẽ nhân đôi (tối đa maxFloor)
 	// để bot tự giãn nhịp tới mức API chấp nhận.
@@ -891,6 +907,644 @@ func main() {
 			fmt.Println("\n👋 Stopped by user")
 			return
 		case <-time.After(interval):
+		}
+	}
+}
+
+// ============================================================================
+// CHẾ ĐỘ DISCORD BOT: gửi tin có nút "Hiện toạ độ" + lắng nghe nút qua Gateway
+// ============================================================================
+// Bật khi có cả DISCORD_BOT_TOKEN và DISCORD_CHANNEL_ID. Không dùng thư viện ngoài:
+// WebSocket (Gateway) được cài tối thiểu bằng thư viện chuẩn.
+
+var (
+	discordAPIBase = "https://discord.com/api/v10"
+	gatewayURL     = "wss://gateway.discord.gg/?v=10&encoding=json"
+)
+
+const revealButtonPrefix = "rv:" // custom_id của nút = "rv:" + reveal_code (tối đa 100 ký tự)
+
+func botEnabled() bool {
+	return os.Getenv("DISCORD_BOT_TOKEN") != "" && os.Getenv("DISCORD_CHANNEL_ID") != ""
+}
+
+// discordRequest gọi REST API của Discord; tự chờ rồi thử lại khi bị 429.
+// token rỗng = không gửi header Authorization (các endpoint interaction dùng token trong URL).
+func discordRequest(method, endpoint, token string, payload any) (int, []byte, error) {
+	var body []byte
+	if payload != nil {
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return 0, nil, err
+		}
+		body = b
+	}
+	for attempt := 0; ; attempt++ {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req, err := http.NewRequest(method, endpoint, rdr)
+		if err != nil {
+			return 0, nil, err
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bot "+token)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("User-Agent", "DiscordBot (pokemon-monitor, 1.0)")
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusTooManyRequests && attempt < 2 {
+			wait := parseRetryAfter(resp.Header.Get("Retry-After"), data)
+			if wait <= 0 {
+				wait = time.Second
+			}
+			if wait > 10*time.Second {
+				wait = 10 * time.Second
+			}
+			time.Sleep(wait)
+			continue
+		}
+		return resp.StatusCode, data, nil
+	}
+}
+
+// sendBotMessage đăng embed vào kênh, kèm nút "Hiện toạ độ" (nếu có reveal_code).
+func sendBotMessage(p PokemonResult) error {
+	payload := map[string]any{"embeds": []DiscordEmbed{buildEmbed(p)}}
+	if cid := revealButtonPrefix + p.RevealCode; p.RevealCode != "" && len(cid) <= 100 {
+		payload["components"] = []any{map[string]any{
+			"type": 1,
+			"components": []any{map[string]any{
+				"type":      2,
+				"style":     1,
+				"label":     "Hiện toạ độ",
+				"emoji":     map[string]any{"name": "📍"},
+				"custom_id": cid,
+			}},
+		}}
+	}
+	endpoint := discordAPIBase + "/channels/" + url.PathEscape(os.Getenv("DISCORD_CHANNEL_ID")) + "/messages"
+	status, body, err := discordRequest(http.MethodPost, endpoint, os.Getenv("DISCORD_BOT_TOKEN"), payload)
+	if err != nil {
+		return err
+	}
+	if status < 200 || status >= 300 {
+		return fmt.Errorf("discord status %d: %s", status, string(body))
+	}
+	return nil
+}
+
+// sendViaBot gửi tối đa batchLimit() con; trả về số con đã xử lý.
+func sendViaBot(pokemonList []PokemonResult) int {
+	limit := len(pokemonList)
+	if max := batchLimit(); limit > max {
+		limit = max
+	}
+	for _, p := range pokemonList[:limit] {
+		name := p.PokemonName
+		if name == "" {
+			name = "Unknown"
+		}
+		if err := sendBotMessage(p); err != nil {
+			fmt.Fprintf(os.Stderr, "❌ Discord bot error for %s: %v\n", name, err)
+			continue
+		}
+		fmt.Printf("✅ Notified: %s (#%s) at %s\n", name, rawToString(p.PokemonID), p.Location)
+	}
+	return limit
+}
+
+// ---- Cache toạ độ (giữ qua các lượt chạy nhờ nằm trong thư mục data/) --------
+
+type revealStore struct {
+	mu   sync.Mutex
+	m    map[string]string
+	path string
+}
+
+var coordsCache = &revealStore{m: map[string]string{}}
+
+func (c *revealStore) load(path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.path = path
+	if data, err := os.ReadFile(path); err == nil {
+		m := map[string]string{}
+		if json.Unmarshal(data, &m) == nil {
+			c.m = m
+		}
+	}
+}
+
+func (c *revealStore) get(code string) (string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	v, ok := c.m[code]
+	return v, ok
+}
+
+func (c *revealStore) set(code, coords string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.m) >= 2000 {
+		c.m = map[string]string{}
+	}
+	c.m[code] = coords
+	if c.path == "" {
+		return
+	}
+	if dir := filepath.Dir(c.path); dir != "" && dir != "." {
+		_ = os.MkdirAll(dir, 0755)
+	}
+	if data, err := json.Marshal(c.m); err == nil {
+		_ = os.WriteFile(c.path, data, 0644)
+	}
+}
+
+var revealCallMu sync.Mutex // gọi reveal lần lượt: tránh gọi trùng và tránh dồn dập
+
+// revealBlockedRemaining: thời gian còn lại của lệnh chặn reveal (0 nếu không bị chặn).
+func revealBlockedRemaining() time.Duration {
+	revealCallMu.Lock()
+	defer revealCallMu.Unlock()
+	return time.Until(revealBlockedUntil)
+}
+
+// ---- Xử lý bấm nút -----------------------------------------------------------
+
+type interactionCreate struct {
+	ID            string `json:"id"`
+	ApplicationID string `json:"application_id"`
+	Token         string `json:"token"`
+	Type          int    `json:"type"`
+	Data          struct {
+		CustomID string `json:"custom_id"`
+	} `json:"data"`
+}
+
+func handleRevealClick(it interactionCreate, bearerToken string) {
+	defer func() {
+		if r := recover(); r != nil {
+			fmt.Fprintf(os.Stderr, "❌ Lỗi xử lý nút: %v\n", r)
+		}
+	}()
+	code := strings.TrimPrefix(it.Data.CustomID, revealButtonPrefix)
+
+	// 1) Phải phản hồi trong 3 giây: báo "đang xử lý" dạng ephemeral (chỉ người bấm thấy)
+	callback := fmt.Sprintf("%s/interactions/%s/%s/callback", discordAPIBase, it.ID, it.Token)
+	status, body, err := discordRequest(http.MethodPost, callback, "", map[string]any{
+		"type": 5,
+		"data": map[string]any{"flags": 64},
+	})
+	if err != nil || status < 200 || status >= 300 {
+		fmt.Fprintf(os.Stderr, "⚠️ Không phản hồi được nút (status %d, err %v): %s\n", status, err, string(body))
+		return
+	}
+
+	// 2) Điền kết quả vào tin phản hồi
+	followup := fmt.Sprintf("%s/webhooks/%s/%s/messages/@original", discordAPIBase, it.ApplicationID, it.Token)
+	reply := func(content, coords string) {
+		payload := map[string]any{"content": content}
+		if coords != "" {
+			payload["components"] = []any{map[string]any{
+				"type": 1,
+				"components": []any{map[string]any{
+					"type":  2,
+					"style": 5,
+					"label": "Mở Google Maps",
+					"url":   "https://www.google.com/maps?q=" + url.QueryEscape(coords),
+				}},
+			}}
+		}
+		if st, b, err := discordRequest(http.MethodPatch, followup, "", payload); err != nil || st < 200 || st >= 300 {
+			fmt.Fprintf(os.Stderr, "⚠️ Không gửi được toạ độ (status %d, err %v): %s\n", st, err, string(b))
+		}
+	}
+
+	revealCallMu.Lock()
+	if c, ok := coordsCache.get(code); ok {
+		revealCallMu.Unlock()
+		reply(c, c)
+		return
+	}
+	if wait := time.Until(revealBlockedUntil); wait > 0 {
+		revealCallMu.Unlock()
+		reply(fmt.Sprintf("⏳ API đang giới hạn lượt lấy toạ độ. Thử lại sau khoảng %s.", wait.Round(time.Second)), "")
+		return
+	}
+	coords, rl, reason := fetchCoords(code, bearerToken)
+	if rl != nil {
+		wait := rl.RetryAfter
+		if wait <= 0 {
+			wait = time.Minute
+		}
+		if wait > 30*time.Minute {
+			wait = 30 * time.Minute
+		}
+		revealBlockedUntil = time.Now().Add(wait + 3*time.Second)
+		fmt.Printf("⏳ Reveal bị rate limit: tạm dừng reveal %s\n", wait.Round(time.Second))
+	}
+	revealCallMu.Unlock()
+
+	switch {
+	case coords != "":
+		coordsCache.set(code, coords)
+		reply(coords, coords)
+	case rl != nil:
+		reply(fmt.Sprintf("⏳ API đang giới hạn lượt lấy toạ độ. Thử lại sau khoảng %s.", revealBlockedRemaining().Round(time.Second)), "")
+	default:
+		reply("⚠️ Không lấy được toạ độ ("+reason+"). Thử bấm lại sau ít phút.", "")
+	}
+}
+
+// ---- WebSocket tối thiểu (RFC 6455) ------------------------------------------
+
+type wsConn struct {
+	conn net.Conn
+	br   *bufio.Reader
+	wmu  sync.Mutex
+}
+
+type wsCloseError struct {
+	Code   int
+	Reason string
+}
+
+func (e *wsCloseError) Error() string {
+	return fmt.Sprintf("websocket đóng (mã %d): %s", e.Code, e.Reason)
+}
+
+func wsDial(rawURL string) (*wsConn, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, err
+	}
+	host := u.Host
+	if u.Port() == "" {
+		if u.Scheme == "wss" {
+			host += ":443"
+		} else {
+			host += ":80"
+		}
+	}
+	d := net.Dialer{Timeout: 15 * time.Second}
+	var conn net.Conn
+	if u.Scheme == "wss" {
+		conn, err = tls.DialWithDialer(&d, "tcp", host, &tls.Config{ServerName: u.Hostname()})
+	} else {
+		conn, err = d.Dial("tcp", host)
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	keyRaw := make([]byte, 16)
+	if _, err := crand.Read(keyRaw); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	key := base64.StdEncoding.EncodeToString(keyRaw)
+	req := "GET " + u.RequestURI() + " HTTP/1.1\r\n" +
+		"Host: " + u.Host + "\r\n" +
+		"Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: " + key + "\r\nSec-WebSocket-Version: 13\r\n\r\n"
+
+	conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := conn.Write([]byte(req)); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		conn.Close()
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		conn.Close()
+		return nil, fmt.Errorf("websocket handshake thất bại: HTTP %d", resp.StatusCode)
+	}
+	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	if resp.Header.Get("Sec-WebSocket-Accept") != base64.StdEncoding.EncodeToString(sum[:]) {
+		conn.Close()
+		return nil, errors.New("websocket handshake: Sec-WebSocket-Accept sai")
+	}
+	conn.SetDeadline(time.Time{})
+	return &wsConn{conn: conn, br: br}, nil
+}
+
+func (w *wsConn) close() { w.conn.Close() }
+
+// writeFrame gửi 1 frame (client bắt buộc phải mask).
+func (w *wsConn) writeFrame(opcode byte, payload []byte) error {
+	w.wmu.Lock()
+	defer w.wmu.Unlock()
+	hdr := []byte{0x80 | opcode}
+	n := len(payload)
+	switch {
+	case n < 126:
+		hdr = append(hdr, 0x80|byte(n))
+	case n <= 0xFFFF:
+		hdr = append(hdr, 0x80|126, byte(n>>8), byte(n))
+	default:
+		hdr = append(hdr, 0x80|127)
+		var l [8]byte
+		binary.BigEndian.PutUint64(l[:], uint64(n))
+		hdr = append(hdr, l[:]...)
+	}
+	mask := make([]byte, 4)
+	if _, err := crand.Read(mask); err != nil {
+		return err
+	}
+	hdr = append(hdr, mask...)
+	masked := make([]byte, n)
+	for i := range payload {
+		masked[i] = payload[i] ^ mask[i%4]
+	}
+	w.conn.SetWriteDeadline(time.Now().Add(15 * time.Second))
+	if _, err := w.conn.Write(append(hdr, masked...)); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (w *wsConn) writeText(b []byte) error { return w.writeFrame(0x1, b) }
+
+// readMessage đọc 1 tin nhắn hoàn chỉnh; tự trả lời ping và trả *wsCloseError khi server đóng.
+func (w *wsConn) readMessage() ([]byte, error) {
+	var msg []byte
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(w.br, hdr[:]); err != nil {
+			return nil, err
+		}
+		fin := hdr[0]&0x80 != 0
+		opcode := hdr[0] & 0x0F
+		masked := hdr[1]&0x80 != 0
+		length := uint64(hdr[1] & 0x7F)
+		switch length {
+		case 126:
+			var l [2]byte
+			if _, err := io.ReadFull(w.br, l[:]); err != nil {
+				return nil, err
+			}
+			length = uint64(binary.BigEndian.Uint16(l[:]))
+		case 127:
+			var l [8]byte
+			if _, err := io.ReadFull(w.br, l[:]); err != nil {
+				return nil, err
+			}
+			length = binary.BigEndian.Uint64(l[:])
+		}
+		if length > 16<<20 {
+			return nil, errors.New("websocket frame quá lớn")
+		}
+		var mask [4]byte
+		if masked {
+			if _, err := io.ReadFull(w.br, mask[:]); err != nil {
+				return nil, err
+			}
+		}
+		payload := make([]byte, length)
+		if _, err := io.ReadFull(w.br, payload); err != nil {
+			return nil, err
+		}
+		if masked {
+			for i := range payload {
+				payload[i] ^= mask[i%4]
+			}
+		}
+		switch opcode {
+		case 0x8: // close
+			ce := &wsCloseError{Code: 1005}
+			if len(payload) >= 2 {
+				ce.Code = int(binary.BigEndian.Uint16(payload[:2]))
+				ce.Reason = string(payload[2:])
+			}
+			_ = w.writeFrame(0x8, payload)
+			return nil, ce
+		case 0x9: // ping
+			_ = w.writeFrame(0xA, payload)
+		case 0xA: // pong
+		case 0x0, 0x1, 0x2:
+			msg = append(msg, payload...)
+			if fin {
+				return msg, nil
+			}
+		}
+	}
+}
+
+// ---- Discord Gateway -----------------------------------------------------------
+
+type gatewayState struct {
+	sessionID string
+	resumeURL string
+	seq       atomic.Int64
+}
+
+func (g *gatewayState) reset() {
+	g.sessionID, g.resumeURL = "", ""
+	g.seq.Store(0)
+}
+
+type gatewayPayload struct {
+	Op int             `json:"op"`
+	D  json.RawMessage `json:"d"`
+	S  *int64          `json:"s"`
+	T  string          `json:"t"`
+}
+
+// runGateway giữ kết nối Gateway cho tới khi ctx bị hủy (tự kết nối lại, có backoff).
+func runGateway(ctx context.Context, botToken, bearerToken string) {
+	st := &gatewayState{}
+	backoff := time.Second
+	for ctx.Err() == nil {
+		connected, err := gatewaySession(ctx, st, botToken, bearerToken)
+		if ctx.Err() != nil {
+			return
+		}
+		var ce *wsCloseError
+		if errors.As(err, &ce) {
+			switch ce.Code {
+			case 4004:
+				fmt.Fprintln(os.Stderr, "❌ DISCORD_BOT_TOKEN sai (4004). Dừng bot Discord.")
+				return
+			case 4010, 4011, 4012, 4013, 4014:
+				fmt.Fprintf(os.Stderr, "❌ Gateway từ chối (mã %d: %s). Dừng bot Discord.\n", ce.Code, ce.Reason)
+				return
+			case 4007, 4009:
+				st.reset()
+			}
+		}
+		if connected {
+			backoff = time.Second
+		}
+		fmt.Fprintf(os.Stderr, "⚠️ Gateway ngắt kết nối: %v (kết nối lại sau %s)\n", err, backoff)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff *= 2; backoff > 30*time.Second {
+			backoff = 30 * time.Second
+		}
+	}
+}
+
+// gatewaySession chạy một phiên kết nối. connected=true nếu đã vào được trạng thái sẵn sàng.
+func gatewaySession(ctx context.Context, st *gatewayState, botToken, bearerToken string) (connected bool, err error) {
+	endpoint := gatewayURL
+	resuming := st.sessionID != ""
+	if resuming && st.resumeURL != "" {
+		endpoint = st.resumeURL + "/?v=10&encoding=json"
+	}
+	ws, err := wsDial(endpoint)
+	if err != nil {
+		return false, err
+	}
+	defer ws.close()
+
+	sessCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() { <-sessCtx.Done(); ws.close() }()
+
+	// HELLO
+	ws.conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	raw, err := ws.readMessage()
+	if err != nil {
+		return false, err
+	}
+	var hello gatewayPayload
+	if err := json.Unmarshal(raw, &hello); err != nil || hello.Op != 10 {
+		return false, fmt.Errorf("gateway: không nhận được HELLO")
+	}
+	var hd struct {
+		HeartbeatInterval float64 `json:"heartbeat_interval"`
+	}
+	_ = json.Unmarshal(hello.D, &hd)
+	interval := time.Duration(hd.HeartbeatInterval) * time.Millisecond
+	if interval <= 0 {
+		interval = 40 * time.Second
+	}
+
+	sendJSON := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		return ws.writeText(b)
+	}
+	sendHeartbeat := func() error {
+		var d any
+		if s := st.seq.Load(); s > 0 {
+			d = s
+		}
+		return sendJSON(map[string]any{"op": 1, "d": d})
+	}
+
+	// Heartbeat
+	var acked atomic.Bool
+	acked.Store(true)
+	go func() {
+		timer := time.NewTimer(time.Duration(rand.Float64() * float64(interval)))
+		defer timer.Stop()
+		for {
+			select {
+			case <-sessCtx.Done():
+				return
+			case <-timer.C:
+				if !acked.Load() {
+					fmt.Fprintln(os.Stderr, "⚠️ Gateway không phản hồi heartbeat, kết nối lại")
+					ws.close()
+					return
+				}
+				acked.Store(false)
+				if err := sendHeartbeat(); err != nil {
+					ws.close()
+					return
+				}
+				timer.Reset(interval)
+			}
+		}
+	}()
+
+	// IDENTIFY hoặc RESUME
+	if resuming {
+		err = sendJSON(map[string]any{"op": 6, "d": map[string]any{
+			"token": botToken, "session_id": st.sessionID, "seq": st.seq.Load(),
+		}})
+	} else {
+		err = sendJSON(map[string]any{"op": 2, "d": map[string]any{
+			"token":   botToken,
+			"intents": 0, // interaction không cần intent nào
+			"properties": map[string]string{
+				"os": "linux", "browser": "pokemon-monitor", "device": "pokemon-monitor",
+			},
+		}})
+	}
+	if err != nil {
+		return false, err
+	}
+
+	for {
+		ws.conn.SetReadDeadline(time.Now().Add(interval*2 + 15*time.Second))
+		raw, err := ws.readMessage()
+		if err != nil {
+			if ctx.Err() != nil {
+				return connected, ctx.Err()
+			}
+			return connected, err
+		}
+		var p gatewayPayload
+		if json.Unmarshal(raw, &p) != nil {
+			continue
+		}
+		if p.S != nil {
+			st.seq.Store(*p.S)
+		}
+		switch p.Op {
+		case 0:
+			switch p.T {
+			case "READY":
+				var rd struct {
+					SessionID        string `json:"session_id"`
+					ResumeGatewayURL string `json:"resume_gateway_url"`
+				}
+				_ = json.Unmarshal(p.D, &rd)
+				st.sessionID, st.resumeURL = rd.SessionID, rd.ResumeGatewayURL
+				connected = true
+				fmt.Println("🤖 Bot Discord đã kết nối Gateway, sẵn sàng nhận lượt bấm nút")
+			case "RESUMED":
+				connected = true
+				fmt.Println("🤖 Bot Discord đã nối lại phiên Gateway")
+			case "INTERACTION_CREATE":
+				var it interactionCreate
+				if json.Unmarshal(p.D, &it) == nil && it.Type == 3 && strings.HasPrefix(it.Data.CustomID, revealButtonPrefix) {
+					go handleRevealClick(it, bearerToken)
+				}
+			}
+		case 1: // server yêu cầu heartbeat ngay
+			_ = sendHeartbeat()
+		case 7: // server yêu cầu kết nối lại
+			return connected, errors.New("gateway yêu cầu kết nối lại")
+		case 9: // phiên không hợp lệ
+			if string(p.D) != "true" {
+				st.reset()
+			}
+			return connected, errors.New("gateway: phiên không hợp lệ")
+		case 11:
+			acked.Store(true)
 		}
 	}
 }

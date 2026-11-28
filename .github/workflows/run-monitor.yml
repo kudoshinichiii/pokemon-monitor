@@ -1,0 +1,52 @@
+name: Run Pokemon Monitor
+
+on:
+  schedule:
+    # Cek tiap 30 menit (GitHub bisa telat beberapa menit)
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: pokemon-monitor
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      # Khôi phục state (ID Pokemon đã thông báo) từ lần chạy trước
+      - name: Restore state
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: monitor-state-${{ github.run_id }}
+          restore-keys: monitor-state-
+
+      - name: Run check once
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+          BEARER_TOKEN: ${{ secrets.BEARER_TOKEN }}
+          STATE_FILE: data/.state.json
+        run: |
+          mkdir -p data
+          go run -buildvcs=false . --once
+
+      # Lưu state lại cho lần chạy sau
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: monitor-state-${{ github.run_id }}
